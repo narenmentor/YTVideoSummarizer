@@ -155,10 +155,29 @@ def _gemini_client(api_key: str):
 
 
 def summarize_text(transcript: str, api_key: str) -> str:
+    return _generate(PROMPT.format(transcript=transcript[:MAX_CHARS]), api_key)
+
+
+VIDEO_NOTE = "(No transcript text is included. Use the attached YouTube video instead.)"
+
+
+def summarize_video(video_id: str, api_key: str) -> str:
+    """Fallback: let Gemini read the YouTube video directly from its URL."""
+    from google.genai import types
+
+    contents = types.Content(
+        role="user",
+        parts=[
+            types.Part(file_data=types.FileData(file_uri=f"https://www.youtube.com/watch?v={video_id}")),
+            types.Part(text=PROMPT.format(transcript=VIDEO_NOTE)),
+        ],
+    )
+    return _generate(contents, api_key)
+
+
+def _generate(contents, api_key: str) -> str:
     try:
-        response = _gemini_client(api_key).models.generate_content(
-            model=MODEL, contents=PROMPT.format(transcript=transcript[:MAX_CHARS])
-        )
+        response = _gemini_client(api_key).models.generate_content(model=MODEL, contents=contents)
     except Exception as exc:
         app.logger.warning("Gemini error: %s", exc)
         raise ApiError("The summary service failed. Please try again in a moment.", 502)
@@ -221,9 +240,21 @@ def summarize():
         app.logger.error("GEMINI_API_KEY is not set")
         return jsonify(error="The server isn't configured yet (missing API key)."), 500
 
-    transcript = get_transcript(video_id)
+    try:
+        transcript = get_transcript(video_id)
+    except ApiError as transcript_err:
+        # Transcript fetch failed (e.g. YouTube blocks the host's IP, as on Vercel).
+        # Fall back to Gemini reading the video URL directly.
+        app.logger.info("Transcript unavailable for %s (%s); trying video fallback",
+                        video_id, transcript_err.message)
+        try:
+            summary = summarize_video(video_id, api_key)
+        except ApiError:
+            raise transcript_err  # both failed: the transcript error explains it best
+        return jsonify(summary=summary, video_id=video_id, source="video")
+
     summary = summarize_text(transcript, api_key)
-    return jsonify(summary=summary, video_id=video_id)
+    return jsonify(summary=summary, video_id=video_id, source="transcript")
 
 
 if __name__ == "__main__":

@@ -51,7 +51,11 @@ docker run -p 8080:8080 -e GEMINI_API_KEY=your-key yt-summarizer
 
 ### YouTube blocks cloud servers
 
-YouTube often refuses transcript requests from cloud provider IPs (AWS, GCP, Render, etc.). It works on your laptop but fails once deployed. The app then shows "YouTube is blocking requests from this server". The fix is to route transcript requests through a residential proxy: set `WEBSHARE_PROXY_USERNAME` and `WEBSHARE_PROXY_PASSWORD` (Webshare "Residential" plan), or `TRANSCRIPT_PROXY_URL` for another provider.
+YouTube often refuses transcript requests from cloud provider IPs (Vercel, AWS, GCP, Render, etc.). It works on your laptop but fails once deployed.
+
+The app handles this automatically: if the transcript can't be fetched for any reason, it sends the YouTube URL straight to Gemini (as a `file_data` part) with the same summary prompt, and Gemini summarizes the video itself. The API response's `source` field says which path was used (`"transcript"` or `"video"`). Only if both fail does the user see the original transcript error.
+
+The video path is slower and uses more Gemini tokens than the transcript path, since Gemini processes the audio and frames. To keep using transcripts on a cloud host, route transcript requests through a residential proxy: set `WEBSHARE_PROXY_USERNAME` and `WEBSHARE_PROXY_PASSWORD` (Webshare "Residential" plan), or `TRANSCRIPT_PROXY_URL` for another provider.
 
 ## Notes
 

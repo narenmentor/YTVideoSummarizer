@@ -97,7 +97,10 @@ def test_summarize_success(client, monkeypatch):
     monkeypatch.setattr(appmod, "_gemini_client", lambda key: gem)
     r = client.post("/api/summarize", json={"url": "https://youtu.be/dQw4w9WgXcQ"})
     assert r.status_code == 200
-    assert r.get_json() == {"summary": "One line.\n- point a\n- point b", "video_id": "dQw4w9WgXcQ"}
+    assert r.get_json() == {
+        "summary": "One line.\n- point a\n- point b", "video_id": "dQw4w9WgXcQ", "source": "transcript"
+    }
+    assert isinstance(gem.calls[0][1], str)  # transcript path sends plain text, no video part
     assert "hello world second line" in gem.calls[0][1]
 
 
@@ -132,14 +135,17 @@ def test_payload_too_large(client):
         (RuntimeError("boom"), 422),
     ],
 )
-def test_transcript_errors(client, monkeypatch, exc, status):
+def test_transcript_errors_when_fallback_fails(client, monkeypatch, exc, status):
     class Api(FakeApi):
         fetch_exc = exc
 
+    gem = FakeGemini(exc=RuntimeError("video not supported"))
     monkeypatch.setattr(appmod, "YouTubeTranscriptApi", Api)
+    monkeypatch.setattr(appmod, "_gemini_client", lambda key: gem)
     r = client.post("/api/summarize", json={"url": "dQw4w9WgXcQ"})
     assert r.status_code == status
     assert r.get_json()["error"]
+    assert len(gem.calls) == 1  # the video fallback was attempted
 
 
 def test_no_transcript_any_language(client, monkeypatch):
@@ -147,6 +153,7 @@ def test_no_transcript_any_language(client, monkeypatch):
         fetch_exc = appmod.NoTranscriptFound("dQw4w9WgXcQ", ["en"], [])
 
     monkeypatch.setattr(appmod, "YouTubeTranscriptApi", Api)
+    monkeypatch.setattr(appmod, "_gemini_client", lambda key: FakeGemini(text=None))
     r = client.post("/api/summarize", json={"url": "dQw4w9WgXcQ"})
     assert r.status_code == 422
 
@@ -193,3 +200,50 @@ def test_rate_limit(client, monkeypatch):
     monkeypatch.setattr(appmod, "RATE_LIMIT_PER_MIN", 2)
     codes = [client.post("/api/summarize", json={"url": "bad"}).status_code for _ in range(3)]
     assert codes == [400, 400, 429]
+
+
+# ---------- video fallback ----------
+
+@pytest.mark.parametrize(
+    "exc", [appmod.RequestBlocked("dQw4w9WgXcQ"), appmod.IpBlocked("dQw4w9WgXcQ"),
+            appmod.TranscriptsDisabled("dQw4w9WgXcQ")]
+)
+def test_falls_back_to_video_url(client, monkeypatch, exc):
+    from google.genai import types
+
+    class Api(FakeApi):
+        fetch_exc = exc
+
+    gem = FakeGemini(text="Video summary.\n- a")
+    monkeypatch.setattr(appmod, "YouTubeTranscriptApi", Api)
+    monkeypatch.setattr(appmod, "_gemini_client", lambda key: gem)
+    r = client.post("/api/summarize", json={"url": "https://youtu.be/dQw4w9WgXcQ"})
+    assert r.status_code == 200
+    assert r.get_json() == {"summary": "Video summary.\n- a", "video_id": "dQw4w9WgXcQ", "source": "video"}
+
+    model, contents = gem.calls[0]
+    assert model == appmod.MODEL
+    assert isinstance(contents, types.Content)
+    video, prompt = contents.parts
+    assert video.file_data.file_uri == "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
+    assert "4 to 6 bullet points" in prompt.text  # same summary prompt
+
+
+def test_video_fallback_empty_reply_keeps_transcript_error(client, monkeypatch):
+    class Api(FakeApi):
+        fetch_exc = appmod.RequestBlocked("dQw4w9WgXcQ")
+
+    monkeypatch.setattr(appmod, "YouTubeTranscriptApi", Api)
+    monkeypatch.setattr(appmod, "_gemini_client", lambda key: FakeGemini(text=""))
+    r = client.post("/api/summarize", json={"url": "dQw4w9WgXcQ"})
+    assert r.status_code == 503
+    assert "blocking" in r.get_json()["error"]
+
+
+def test_gemini_failure_after_transcript_does_not_use_fallback(client, monkeypatch):
+    gem = FakeGemini(exc=RuntimeError("quota"))
+    monkeypatch.setattr(appmod, "YouTubeTranscriptApi", FakeApi)
+    monkeypatch.setattr(appmod, "_gemini_client", lambda key: gem)
+    r = client.post("/api/summarize", json={"url": "dQw4w9WgXcQ"})
+    assert r.status_code == 502
+    assert len(gem.calls) == 1
