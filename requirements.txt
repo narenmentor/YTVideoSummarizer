@@ -1,0 +1,5 @@
+flask>=3.1,<4
+youtube-transcript-api>=1.2,<2
+google-genai>=1.0
+python-dotenv>=1.0,<2
+gunicorn>=23.0; platform_system != "Windows"
